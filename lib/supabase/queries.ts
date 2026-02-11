@@ -33,7 +33,8 @@ export async function getSeatsWithStatus(storeId: string): Promise<SeatWithStatu
     .select(`
       *,
       seat_status (
-        status
+        status,
+        updated_at
       )
     `)
     .eq('store_id', storeId)
@@ -45,5 +46,6 @@ export async function getSeatsWithStatus(storeId: string): Promise<SeatWithStatu
   return data.map((seat: any) => ({
     ...seat,
     status: seat.seat_status?.status || 'available',
+    updated_at: seat.seat_status?.updated_at,
   })) as SeatWithStatus[]
 }

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import type { Store, Layout, SeatWithStatus, SeatStatusType } from '@/types/database'
@@ -35,8 +35,44 @@ export default function AdminStoreLayoutClient({
   const [seats, setSeats] = useState<SeatWithStatus[]>(initialSeats)
   const [selectedSeat, setSelectedSeat] = useState<SeatWithStatus | null>(null)
   const [isUpdating, setIsUpdating] = useState(false)
+  const [imageScale, setImageScale] = useState({ scaleX: 1, scaleY: 1 })
+  const imageRef = useRef<HTMLImageElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
   const router = useRouter()
   const supabase = createClient()
+
+  // 画像のスケールを計算
+  useEffect(() => {
+    const updateImageScale = () => {
+      if (imageRef.current && containerRef.current && layout.image_url) {
+        const container = containerRef.current
+        const img = imageRef.current
+        
+        // コンテナの実際のサイズ
+        const containerWidth = container.offsetWidth
+        const containerHeight = container.offsetHeight
+        
+        // 画像の実際の表示サイズ（object-containでスケールされた後）
+        const imgDisplayWidth = img.offsetWidth
+        const imgDisplayHeight = img.offsetHeight
+        
+        // スケール比率を計算
+        const scaleX = imgDisplayWidth / layout.canvas_width
+        const scaleY = imgDisplayHeight / layout.canvas_height
+        
+        setImageScale({ scaleX, scaleY })
+      }
+    }
+
+    updateImageScale()
+    
+    // リサイズ時に再計算
+    window.addEventListener('resize', updateImageScale)
+    
+    return () => {
+      window.removeEventListener('resize', updateImageScale)
+    }
+  }, [layout.image_url, layout.canvas_width, layout.canvas_height])
 
   useEffect(() => {
     // Realtime購読
@@ -188,14 +224,29 @@ export default function AdminStoreLayoutClient({
 
         {/* レイアウトキャンバス */}
         <div className="bg-white rounded-lg shadow-lg p-4 overflow-auto mb-6">
-          <div className="relative mx-auto" style={canvasStyle}>
+          <div ref={containerRef} className="relative mx-auto" style={canvasStyle}>
             {/* 背景画像 */}
             {layout.image_url && (
               <img
+                ref={imageRef}
                 src={layout.image_url}
                 alt={`${store.name}のレイアウト`}
                 className="absolute inset-0 w-full h-full object-contain"
                 style={{ zIndex: 0 }}
+                onLoad={() => {
+                  // 画像読み込み後にスケールを再計算
+                  if (imageRef.current && containerRef.current) {
+                    const container = containerRef.current
+                    const img = imageRef.current
+                    const containerWidth = container.offsetWidth
+                    const containerHeight = container.offsetHeight
+                    const imgDisplayWidth = img.offsetWidth
+                    const imgDisplayHeight = img.offsetHeight
+                    const scaleX = imgDisplayWidth / layout.canvas_width
+                    const scaleY = imgDisplayHeight / layout.canvas_height
+                    setImageScale({ scaleX, scaleY })
+                  }
+                }}
               />
             )}
 
@@ -207,10 +258,10 @@ export default function AdminStoreLayoutClient({
                   onClick={() => handleSeatClick(seat)}
                   className="absolute transition-all hover:scale-110"
                   style={{
-                    left: `${seat.position_x}px`,
-                    top: `${seat.position_y}px`,
-                    width: `${seat.width}px`,
-                    height: `${seat.height}px`,
+                    left: `${seat.position_x * imageScale.scaleX}px`,
+                    top: `${seat.position_y * imageScale.scaleY}px`,
+                    width: `${seat.width * imageScale.scaleX}px`,
+                    height: `${seat.height * imageScale.scaleY}px`,
                   }}
                   title={`${seat.name} (${seat.code}) - ${STATUS_LABELS[seat.status]}`}
                 >

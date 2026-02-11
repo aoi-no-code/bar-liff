@@ -1,6 +1,6 @@
 import { notFound, redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
-import { getStoreBySlug, getLayoutByStoreId } from '@/lib/supabase/queries'
+import { getStoreBySlug, getLayoutByStoreId, getSeatsWithStatus } from '@/lib/supabase/queries'
 import LayoutEditor from './LayoutEditor'
 
 interface PageProps {
@@ -24,7 +24,10 @@ export default async function LayoutPage({ params }: PageProps) {
     notFound()
   }
 
-  const layout = await getLayoutByStoreId(store.id)
+  const [layout, seats] = await Promise.all([
+    getLayoutByStoreId(store.id),
+    getSeatsWithStatus(store.id),
+  ])
 
-  return <LayoutEditor store={store} initialLayout={layout} />
+  return <LayoutEditor store={store} initialLayout={layout} initialSeats={seats} />
 }

@@ -41,4 +41,5 @@ export interface SeatStatus {
 
 export interface SeatWithStatus extends Seat {
   status: SeatStatusType
+  updated_at?: string
 }

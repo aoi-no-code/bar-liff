@@ -1,102 +1,677 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
-import type { Store, Layout } from '@/types/database'
+import type { Store, Layout, SeatWithStatus, SeatStatusType } from '@/types/database'
 
 interface LayoutEditorProps {
   store: Store
   initialLayout: Layout | null
+  initialSeats: SeatWithStatus[]
 }
 
-export default function LayoutEditor({ store, initialLayout }: LayoutEditorProps) {
+const STATUS_COLORS: Record<SeatStatusType, string> = {
+  available: 'bg-green-500',
+  occupied: 'bg-red-500',
+  reserved: 'bg-yellow-500',
+  cleaning: 'bg-blue-500',
+}
+
+const STATUS_LABELS: Record<SeatStatusType, string> = {
+  available: '空き',
+  occupied: '使用中',
+  reserved: '予約',
+  cleaning: '清掃中',
+}
+
+interface StorageFile {
+  name: string
+  id: string
+  updated_at: string
+  created_at: string
+  last_accessed_at: string
+  metadata: Record<string, any>
+}
+
+export default function LayoutEditor({ store, initialLayout, initialSeats }: LayoutEditorProps) {
   const [layout, setLayout] = useState<Layout | null>(initialLayout)
-  const [imageFile, setImageFile] = useState<File | null>(null)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(
+  // 重複を除去して初期化
+  const [seats, setSeats] = useState<SeatWithStatus[]>(() => {
+    const uniqueSeats = new Map<string, SeatWithStatus>()
+    initialSeats.forEach(seat => {
+      if (!uniqueSeats.has(seat.id)) {
+        uniqueSeats.set(seat.id, seat)
+      }
+    })
+    return Array.from(uniqueSeats.values())
+  })
+  const [selectedImageUrl, setSelectedImageUrl] = useState<string | null>(
     initialLayout?.image_url || null
   )
-  const [canvasWidth, setCanvasWidth] = useState(initialLayout?.canvas_width || 1000)
-  const [canvasHeight, setCanvasHeight] = useState(initialLayout?.canvas_height || 600)
-  const [isUploading, setIsUploading] = useState(false)
+  const [storageImages, setStorageImages] = useState<StorageFile[]>([])
+  const [isLoadingImages, setIsLoadingImages] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
+  const [isAddingSeat, setIsAddingSeat] = useState(false)
+  const [successMessage, setSuccessMessage] = useState<string | null>(null)
+  const [seatType, setSeatType] = useState<'box' | 'counter'>('box') // ボックス席 or カウンター席
+  const [selectedSeat, setSelectedSeat] = useState<SeatWithStatus | null>(null)
+  const [draggingSeat, setDraggingSeat] = useState<{ seat: SeatWithStatus; offsetX: number; offsetY: number } | null>(null)
+  const [resizingSeat, setResizingSeat] = useState<{ seat: SeatWithStatus; corner: string } | null>(null)
+  const [snapLines, setSnapLines] = useState<{ type: 'vertical' | 'horizontal'; position: number }[]>([])
+  const [imageSize, setImageSize] = useState({ width: 1000, height: 600 })
+  const imageRef = useRef<HTMLImageElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
   const router = useRouter()
   const supabase = createClient()
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (file) {
-      // 画像ファイルのみ許可
-      if (!file.type.startsWith('image/')) {
-        alert('画像ファイルを選択してください')
-        return
+  // Storageから画像一覧を取得
+  useEffect(() => {
+    async function fetchStorageImages() {
+      setIsLoadingImages(true)
+      try {
+        // Supabase Storageのlist()は、パスを指定しない場合はundefinedを渡すか、空文字列を渡す
+        // ただし、実際にはパラメータを省略するか、正しいパスを指定する必要がある
+        let allFiles: any[] = []
+        
+        // 方法1: ルートから取得を試みる（パラメータを省略）
+        // Supabase Storageのlist()は、パスを指定しない場合は空文字列を渡す
+        const rootResult = await supabase.storage
+          .from('layouts')
+          .list('', {
+            limit: 100,
+            offset: 0,
+          })
+        
+        if (rootResult.data && rootResult.data.length > 0) {
+          allFiles = rootResult.data
+        } else if (store.id) {
+          // 方法2: 店舗IDフォルダをチェック
+          const folderResult = await supabase.storage
+            .from('layouts')
+            .list(store.id, {
+              limit: 100,
+              offset: 0,
+            })
+          
+          if (folderResult.data && folderResult.data.length > 0) {
+            allFiles = folderResult.data
+          }
+        }
+        
+        // 画像ファイルのみをフィルタリング
+        // Supabase Storageのlist()は、ファイルとフォルダの両方を返す可能性がある
+        // ファイルはidプロパティを持ち、フォルダはidがnullまたはundefined
+        const imageFiles = allFiles.filter((file) => {
+          // ファイル名が存在し、画像拡張子を持つ
+          const hasImageExtension = file.name && /\.(jpg|jpeg|png|gif|webp|svg)$/i.test(file.name)
+          // idが存在する場合はファイル、存在しない場合はフォルダ
+          const isFile = file.id !== null && file.id !== undefined
+          return hasImageExtension && isFile
+        })
+        setStorageImages(imageFiles)
+      } catch (error: any) {
+        alert(`画像一覧の取得に失敗しました: ${error.message || JSON.stringify(error)}`)
+      } finally {
+        setIsLoadingImages(false)
       }
-      setImageFile(file)
-      // プレビュー用URLを作成
-      const url = URL.createObjectURL(file)
-      setPreviewUrl(url)
+    }
+
+    fetchStorageImages()
+  }, [store.id, supabase])
+
+  // 画像のサイズを取得
+  const handleImageLoad = () => {
+    if (imageRef.current) {
+      setImageSize({
+        width: imageRef.current.naturalWidth,
+        height: imageRef.current.naturalHeight,
+      })
     }
   }
 
-  const handleUpload = async () => {
-    if (!imageFile) {
-      alert('画像を選択してください')
+  // 画像を選択
+  const handleSelectImage = (fileName: string) => {
+    // 画像がルートにあるか、店舗IDフォルダ内にあるかを判定
+    // ファイル名にスラッシュが含まれていればそのまま使用、そうでなければルートにあると仮定
+    const filePath = fileName.includes('/') ? fileName : fileName
+    const publicUrl = supabase.storage.from('layouts').getPublicUrl(filePath).data.publicUrl
+    setSelectedImageUrl(publicUrl)
+    setSelectedSeat(null)
+    setIsAddingSeat(false)
+  }
+
+  // 画像上でクリックして座席を配置
+  const handleImageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!selectedImageUrl || !containerRef.current || !imageRef.current) return
+
+    const containerRect = containerRef.current.getBoundingClientRect()
+    const imgRect = imageRef.current.getBoundingClientRect()
+
+    // クリック位置をコンテナ基準に変換
+    const clickX = e.clientX - containerRect.left
+    const clickY = e.clientY - containerRect.top
+
+    // 画像の左上からの相対位置を計算
+    const imgOffsetX = imgRect.left - containerRect.left
+    const imgOffsetY = imgRect.top - containerRect.top
+
+    // 画像内のクリック位置
+    const imgClickX = clickX - imgOffsetX
+    const imgClickY = clickY - imgOffsetY
+
+    // 画像の表示サイズと実際のサイズの比率
+    const scaleX = imageRef.current.naturalWidth / imgRect.width
+    const scaleY = imageRef.current.naturalHeight / imgRect.height
+
+    // 実際の画像サイズでの座標
+    const actualX = imgClickX * scaleX
+    const actualY = imgClickY * scaleY
+
+    // 画像の範囲外をクリックした場合は無視
+    if (actualX < 0 || actualY < 0 || actualX > imageRef.current.naturalWidth || actualY > imageRef.current.naturalHeight) {
       return
     }
 
-    setIsUploading(true)
-    try {
-      // ファイル名を生成（店舗slug + タイムスタンプ）
-      const fileExt = imageFile.name.split('.').pop()
-      const fileName = `${store.slug}-${Date.now()}.${fileExt}`
-      const filePath = `${store.id}/${fileName}`
+    // リサイズ中の場合は座席の移動や追加を無視
+    if (resizingSeat) return
 
-      // Supabase Storageにアップロード
-      const { data, error: uploadError } = await supabase.storage
-        .from('layouts')
-        .upload(filePath, imageFile, {
-          cacheControl: '3600',
-          upsert: false,
-        })
+    // 座席追加モードの場合
+    if (isAddingSeat) {
+      // 座席を追加
+      handleAddSeat(actualX, actualY)
+    } else if (!draggingSeat) {
+      // 既存の座席をクリックした場合
+      const clickedSeat = seats.find((seat) => {
+        const seatDisplayX = (seat.position_x / scaleX)
+        const seatDisplayY = (seat.position_y / scaleY)
+        const seatDisplayWidth = seat.width / scaleX
+        const seatDisplayHeight = seat.height / scaleY
+        
+        return (
+          imgClickX >= seatDisplayX &&
+          imgClickX <= seatDisplayX + seatDisplayWidth &&
+          imgClickY >= seatDisplayY &&
+          imgClickY <= seatDisplayY + seatDisplayHeight
+        )
+      })
 
-      if (uploadError) throw uploadError
-
-      // 公開URLを取得
-      const {
-        data: { publicUrl },
-      } = supabase.storage.from('layouts').getPublicUrl(filePath)
-
-      setPreviewUrl(publicUrl)
-      alert('画像のアップロードが完了しました。保存ボタンをクリックして設定を保存してください。')
-    } catch (error: any) {
-      console.error('Error uploading image:', error)
-      alert(`アップロードエラー: ${error.message}`)
-    } finally {
-      setIsUploading(false)
+      if (clickedSeat) {
+        setSelectedSeat(clickedSeat)
+        setIsAddingSeat(false)
+      }
     }
   }
 
+  // マウス移動時の処理（ドラッグ&リサイズ）
+  useEffect(() => {
+    if (!draggingSeat && !resizingSeat) return
+
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!selectedImageUrl || !containerRef.current || !imageRef.current) return
+
+      const containerRect = containerRef.current.getBoundingClientRect()
+      const imgRect = imageRef.current.getBoundingClientRect()
+      const imgOffsetX = imgRect.left - containerRect.left
+      const imgOffsetY = imgRect.top - containerRect.top
+      const scaleX = imageRef.current.naturalWidth / imgRect.width
+      const scaleY = imageRef.current.naturalHeight / imgRect.height
+
+      const mouseX = e.clientX - containerRect.left
+      const mouseY = e.clientY - containerRect.top
+      const imgClickX = mouseX - imgOffsetX
+      const imgClickY = mouseY - imgOffsetY
+      const actualX = imgClickX * scaleX
+      const actualY = imgClickY * scaleY
+
+      // ドラッグ中の処理
+      if (draggingSeat) {
+        const seat = draggingSeat.seat
+        let newX = Math.max(0, Math.min(actualX - draggingSeat.offsetX, imageRef.current!.naturalWidth - seat.width))
+        let newY = Math.max(0, Math.min(actualY - draggingSeat.offsetY, imageRef.current!.naturalHeight - seat.height))
+        
+        // スナップ機能: 他の座席との位置関係を検出
+        const snapThreshold = 10 // スナップする距離の閾値（ピクセル）
+        const snapLines: { type: 'vertical' | 'horizontal'; position: number }[] = []
+        
+        // 重複を除去した座席リストを使用
+        const uniqueSeats = Array.from(new Map(seats.map(s => [s.id, s])).values())
+        
+        // 他の座席との位置関係をチェック
+        uniqueSeats.forEach((otherSeat) => {
+          if (otherSeat.id === seat.id) return
+          
+          // 左端の位置
+          const leftDiff = Math.abs(newX - otherSeat.position_x)
+          if (leftDiff < snapThreshold) {
+            newX = otherSeat.position_x
+            snapLines.push({ type: 'vertical', position: otherSeat.position_x * scaleX + imgOffsetX })
+          }
+          
+          // 右端の位置
+          const rightDiff = Math.abs((newX + seat.width) - (otherSeat.position_x + otherSeat.width))
+          if (rightDiff < snapThreshold) {
+            newX = otherSeat.position_x + otherSeat.width - seat.width
+            snapLines.push({ type: 'vertical', position: (otherSeat.position_x + otherSeat.width) * scaleX + imgOffsetX })
+          }
+          
+          // 中央の位置（X軸）
+          const centerX = newX + seat.width / 2
+          const otherCenterX = otherSeat.position_x + otherSeat.width / 2
+          const centerXDiff = Math.abs(centerX - otherCenterX)
+          if (centerXDiff < snapThreshold) {
+            newX = otherCenterX - seat.width / 2
+            snapLines.push({ type: 'vertical', position: otherCenterX * scaleX + imgOffsetX })
+          }
+          
+          // 上端の位置
+          const topDiff = Math.abs(newY - otherSeat.position_y)
+          if (topDiff < snapThreshold) {
+            newY = otherSeat.position_y
+            snapLines.push({ type: 'horizontal', position: otherSeat.position_y * scaleY + imgOffsetY })
+          }
+          
+          // 下端の位置
+          const bottomDiff = Math.abs((newY + seat.height) - (otherSeat.position_y + otherSeat.height))
+          if (bottomDiff < snapThreshold) {
+            newY = otherSeat.position_y + otherSeat.height - seat.height
+            snapLines.push({ type: 'horizontal', position: (otherSeat.position_y + otherSeat.height) * scaleY + imgOffsetY })
+          }
+          
+          // 中央の位置（Y軸）
+          const centerY = newY + seat.height / 2
+          const otherCenterY = otherSeat.position_y + otherSeat.height / 2
+          const centerYDiff = Math.abs(centerY - otherCenterY)
+          if (centerYDiff < snapThreshold) {
+            newY = otherCenterY - seat.height / 2
+            snapLines.push({ type: 'horizontal', position: otherCenterY * scaleY + imgOffsetY })
+          }
+        })
+        
+        setSnapLines(snapLines)
+        setSeats((prevSeats) => prevSeats.map((s) => 
+          s.id === seat.id 
+            ? { ...s, position_x: newX, position_y: newY }
+            : s
+        ))
+      }
+
+      // リサイズ中の処理
+      if (resizingSeat) {
+        const seat = resizingSeat.seat
+        const corner = resizingSeat.corner
+        const isCounter = getSeatType(seat) === 'counter' // カウンター席かどうかを判定
+        let newWidth = seat.width
+        let newHeight = seat.height
+        let newX = seat.position_x
+        let newY = seat.position_y
+
+        if (corner.includes('e')) {
+          newWidth = Math.max(20, actualX - seat.position_x)
+        }
+        if (corner.includes('w')) {
+          newWidth = Math.max(20, seat.position_x + seat.width - actualX)
+          newX = Math.max(0, actualX)
+        }
+        if (corner.includes('s')) {
+          newHeight = Math.max(20, actualY - seat.position_y)
+        }
+        if (corner.includes('n')) {
+          newHeight = Math.max(20, seat.position_y + seat.height - actualY)
+          newY = Math.max(0, actualY)
+        }
+
+        // カウンター席の場合は、widthとheightを同じ値に保つ
+        if (isCounter) {
+          // 変更された方の値に合わせる（より大きな変更があった方）
+          const widthChange = Math.abs(newWidth - seat.width)
+          const heightChange = Math.abs(newHeight - seat.height)
+          
+          if (widthChange > heightChange) {
+            // widthが変更された場合、heightをwidthに合わせる
+            newHeight = newWidth
+          } else {
+            // heightが変更された場合、widthをheightに合わせる
+            newWidth = newHeight
+          }
+        }
+
+        // 画像の範囲内に収める
+        if (newX + newWidth > imageRef.current!.naturalWidth) {
+          newWidth = imageRef.current!.naturalWidth - newX
+          // カウンター席の場合は、heightも調整
+          if (isCounter) {
+            newHeight = newWidth
+          }
+        }
+        if (newY + newHeight > imageRef.current!.naturalHeight) {
+          newHeight = imageRef.current!.naturalHeight - newY
+          // カウンター席の場合は、widthも調整
+          if (isCounter) {
+            newWidth = newHeight
+          }
+        }
+
+        setSeats((prevSeats) => prevSeats.map((s) => 
+          s.id === seat.id 
+            ? { ...s, position_x: newX, position_y: newY, width: newWidth, height: newHeight }
+            : s
+        ))
+      }
+    }
+
+    const handleMouseUp = () => {
+      if (draggingSeat) {
+        const currentSeat = seats.find(s => s.id === draggingSeat.seat.id)
+        if (currentSeat) {
+          handleSeatMove(currentSeat, currentSeat.position_x, currentSeat.position_y)
+        }
+      }
+      if (resizingSeat) {
+        const currentSeat = seats.find(s => s.id === resizingSeat.seat.id)
+        if (currentSeat) {
+          handleSeatResize(currentSeat, currentSeat.width, currentSeat.height)
+        }
+      }
+      setDraggingSeat(null)
+      setResizingSeat(null)
+      setSnapLines([])
+    }
+
+    document.addEventListener('mousemove', handleMouseMove)
+    document.addEventListener('mouseup', handleMouseUp)
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove)
+      document.removeEventListener('mouseup', handleMouseUp)
+    }
+  }, [draggingSeat, resizingSeat, selectedImageUrl, seats])
+
+
+  // 座席のドラッグ開始
+  const handleSeatMouseDown = (e: React.MouseEvent, seat: SeatWithStatus) => {
+    e.stopPropagation()
+    // リサイズハンドルをクリックした場合は無視
+    if ((e.target as HTMLElement).classList.contains('cursor-nwse-resize') || 
+        (e.target as HTMLElement).classList.contains('cursor-nesw-resize')) {
+      return
+    }
+    
+    if (!containerRef.current || !imageRef.current) return
+    
+    const containerRect = containerRef.current.getBoundingClientRect()
+    const imgRect = imageRef.current.getBoundingClientRect()
+    const imgOffsetX = imgRect.left - containerRect.left
+    const imgOffsetY = imgRect.top - containerRect.top
+    const scaleX = imageRef.current.naturalWidth / imgRect.width
+    const scaleY = imageRef.current.naturalHeight / imgRect.height
+    
+    const mouseX = e.clientX - containerRect.left
+    const mouseY = e.clientY - containerRect.top
+    const imgClickX = mouseX - imgOffsetX
+    const imgClickY = mouseY - imgOffsetY
+    const actualX = imgClickX * scaleX
+    const actualY = imgClickY * scaleY
+    
+    // クリック位置から座席の左上角までのオフセットを計算
+    const offsetX = actualX - seat.position_x
+    const offsetY = actualY - seat.position_y
+    
+    setSelectedSeat(seat)
+    setDraggingSeat({ seat, offsetX, offsetY })
+  }
+
+  // リサイズハンドルのマウスダウン
+  const handleResizeMouseDown = (e: React.MouseEvent, seat: SeatWithStatus, corner: string) => {
+    e.stopPropagation()
+    setSelectedSeat(seat)
+    setResizingSeat({ seat, corner })
+  }
+
+  // 座席タイプを判定（width === height ならカウンター席、それ以外はボックス席）
+  const getSeatType = (seat: SeatWithStatus): 'box' | 'counter' => {
+    return seat.width === seat.height ? 'counter' : 'box'
+  }
+
+  // 重複しない座席コードを生成するヘルパー関数
+  const generateUniqueSeatCode = async (type: 'box' | 'counter'): Promise<string> => {
+    const prefix = type === 'box' ? 'B' : 'C'
+    
+    // データベースから既存の座席コードを取得（is_activeに関わらず）
+    const { data: existingSeats } = await supabase
+      .from('seats')
+      .select('code')
+      .eq('store_id', store.id)
+      .like('code', `${prefix}%`)
+    
+    const existingCodes = new Set(existingSeats?.map(s => s.code) || [])
+    
+    // 使用可能な次の番号を見つける
+    let seatNumber = 1
+    while (existingCodes.has(`${prefix}${seatNumber}`)) {
+      seatNumber++
+    }
+    
+    return `${prefix}${seatNumber}`
+  }
+
+  // 座席を追加
+  const handleAddSeat = async (x: number, y: number) => {
+    try {
+      // 重複しないコードを生成
+      const code = await generateUniqueSeatCode(seatType)
+      const seatNumber = parseInt(code.replace(/[BC]/, ''))
+      const name = seatType === 'box' ? `ボックス席${seatNumber}` : `カウンター席${seatNumber}`
+
+      // ボックス席は四角（width !== height）、カウンター席は丸（width === height）
+      const width = seatType === 'box' ? 100 : 80
+      const height = seatType === 'box' ? 80 : 80
+
+      const { data: newSeat, error } = await supabase
+        .from('seats')
+        .insert({
+          store_id: store.id,
+          code: code,
+          name: name,
+          capacity: seatType === 'counter' ? 1 : 4, // カウンター席は1名、ボックス席は4名
+          position_x: Math.round(x),
+          position_y: Math.round(y),
+          width: width,
+          height: height,
+          is_active: true,
+        })
+        .select()
+        .single()
+
+      if (error) throw error
+
+      // seat_statusはトリガーで自動的に作成されるため、取得する
+      const { data: seatStatusData } = await supabase
+        .from('seat_status')
+        .select('status')
+        .eq('seat_id', newSeat.id)
+        .single()
+
+      const seatWithStatus: SeatWithStatus = {
+        ...newSeat,
+        status: (seatStatusData?.status as SeatStatusType) || 'available',
+      }
+
+      // 重複をチェックして追加
+      setSeats((prevSeats) => {
+        if (prevSeats.some(s => s.id === seatWithStatus.id)) {
+          return prevSeats // 既に存在する場合は追加しない
+        }
+        return [...prevSeats, seatWithStatus]
+      })
+      setIsAddingSeat(false)
+      setSelectedSeat(seatWithStatus)
+      setSuccessMessage('座席を追加しました')
+      setTimeout(() => setSuccessMessage(null), 3000)
+    } catch (error: any) {
+      alert(`座席の追加に失敗しました: ${error.message}`)
+    }
+  }
+
+  // 座席をコピー
+  const handleCopySeat = async (seat: SeatWithStatus) => {
+    try {
+      // 重複しないコードを生成
+      const seatType = getSeatType(seat)
+      const code = await generateUniqueSeatCode(seatType)
+      const seatNumber = parseInt(code.replace(/[BC]/, ''))
+      const name = seatType === 'box' ? `ボックス席${seatNumber}` : `カウンター席${seatNumber}`
+
+      const { data: newSeat, error } = await supabase
+        .from('seats')
+        .insert({
+          store_id: store.id,
+          code: code,
+          name: name,
+          capacity: seat.capacity,
+          position_x: seat.position_x + 20, // 少しずらして配置
+          position_y: seat.position_y + 20,
+          width: seat.width,
+          height: seat.height,
+          is_active: true,
+        })
+        .select()
+        .single()
+
+      if (error) throw error
+
+      // seat_statusはトリガーで自動的に作成されるため、取得する
+      const { data: seatStatusData } = await supabase
+        .from('seat_status')
+        .select('status')
+        .eq('seat_id', newSeat.id)
+        .single()
+
+      const seatWithStatus: SeatWithStatus = {
+        ...newSeat,
+        status: (seatStatusData?.status as SeatStatusType) || 'available',
+      }
+
+      // 重複をチェックして追加
+      setSeats((prevSeats) => {
+        if (prevSeats.some(s => s.id === seatWithStatus.id)) {
+          return prevSeats // 既に存在する場合は追加しない
+        }
+        return [...prevSeats, seatWithStatus]
+      })
+      setSelectedSeat(seatWithStatus)
+      setIsAddingSeat(false)
+      setSuccessMessage('座席をコピーしました')
+      setTimeout(() => setSuccessMessage(null), 3000)
+    } catch (error: any) {
+      alert(`座席のコピーに失敗しました: ${error.message}`)
+    }
+  }
+
+  // 座席を移動
+  const handleSeatMove = async (seat: SeatWithStatus, newX: number, newY: number) => {
+    try {
+      const { error } = await supabase
+        .from('seats')
+        .update({
+          position_x: Math.round(newX),
+          position_y: Math.round(newY),
+        })
+        .eq('id', seat.id)
+
+      if (error) throw error
+
+      setSeats(seats.map((s) => 
+        s.id === seat.id 
+          ? { ...s, position_x: Math.round(newX), position_y: Math.round(newY) }
+          : s
+      ))
+      setSuccessMessage('座席の位置を更新しました')
+      setTimeout(() => setSuccessMessage(null), 3000)
+    } catch (error: any) {
+      alert(`座席の移動に失敗しました: ${error.message}`)
+    }
+  }
+
+  // 座席をリサイズ
+  const handleSeatResize = async (seat: SeatWithStatus, newWidth: number, newHeight: number) => {
+    try {
+      const { error } = await supabase
+        .from('seats')
+        .update({
+          width: Math.round(newWidth),
+          height: Math.round(newHeight),
+        })
+        .eq('id', seat.id)
+
+      if (error) throw error
+
+      setSeats(seats.map((s) => 
+        s.id === seat.id 
+          ? { ...s, width: Math.round(newWidth), height: Math.round(newHeight) }
+          : s
+      ))
+      setSuccessMessage('座席のサイズを更新しました')
+      setTimeout(() => setSuccessMessage(null), 3000)
+    } catch (error: any) {
+      alert(`座席のサイズ変更に失敗しました: ${error.message}`)
+    }
+  }
+
+  // 座席を削除
+  const handleDeleteSeat = async (seat: SeatWithStatus) => {
+    if (!confirm(`座席を削除しますか？`)) return
+
+    try {
+      // まずローカル状態から削除（即座にUIから消す）
+      setSeats(seats.filter((s) => s.id !== seat.id))
+      setSelectedSeat(null)
+      
+      // その後、is_activeをfalseに設定して削除（論理削除）
+      const { error } = await supabase
+        .from('seats')
+        .update({ is_active: false })
+        .eq('id', seat.id)
+
+      if (error) {
+        // エラーが発生した場合は、ローカル状態を元に戻す
+        setSeats([...seats, seat])
+        console.error('Delete seat error:', error)
+        throw error
+      }
+      setSuccessMessage('座席を削除しました')
+      setTimeout(() => setSuccessMessage(null), 3000)
+    } catch (error: any) {
+      console.error('Error deleting seat:', error)
+      alert(`座席の削除に失敗しました: ${error.message || JSON.stringify(error)}`)
+    }
+  }
+
+  // レイアウトを保存
   const handleSave = async () => {
-    if (!previewUrl) {
-      alert('画像をアップロードしてください')
+    if (!selectedImageUrl) {
+      alert('画像を選択してください')
       return
     }
 
     setIsSaving(true)
     try {
+      const canvasWidth = imageSize.width || 1000
+      const canvasHeight = imageSize.height || 600
+
       if (layout) {
         // 既存のレイアウトを更新
         const { error } = await supabase
           .from('layouts')
           .update({
-            image_url: previewUrl,
+            image_url: selectedImageUrl,
             canvas_width: canvasWidth,
             canvas_height: canvasHeight,
           })
           .eq('id', layout.id)
 
         if (error) throw error
-        alert('レイアウト設定を保存しました')
+        setSuccessMessage('レイアウト設定を保存しました')
+        setTimeout(() => setSuccessMessage(null), 3000)
       } else {
         // 新しいレイアウトを作成
         const { data: newLayout, error } = await supabase
@@ -104,7 +679,7 @@ export default function LayoutEditor({ store, initialLayout }: LayoutEditorProps
           .insert({
             store_id: store.id,
             type: 'image',
-            image_url: previewUrl,
+            image_url: selectedImageUrl,
             canvas_width: canvasWidth,
             canvas_height: canvasHeight,
           })
@@ -113,10 +688,10 @@ export default function LayoutEditor({ store, initialLayout }: LayoutEditorProps
 
         if (error) throw error
         setLayout(newLayout)
-        alert('レイアウト設定を保存しました')
+        setSuccessMessage('レイアウト設定を保存しました')
+        setTimeout(() => setSuccessMessage(null), 3000)
       }
     } catch (error: any) {
-      console.error('Error saving layout:', error)
       const message = error?.message || error?.error_description || String(error)
       alert(`保存エラー: ${message}`)
     } finally {
@@ -124,9 +699,50 @@ export default function LayoutEditor({ store, initialLayout }: LayoutEditorProps
     }
   }
 
+
   return (
     <div className="min-h-screen bg-gray-50 p-2 sm:p-4">
-      <div className="max-w-4xl mx-auto">
+      <div className="max-w-7xl mx-auto">
+        {/* 成功メッセージ */}
+        {successMessage && (
+          <div className="fixed top-4 right-4 z-50 animate-in slide-in-from-top-5 fade-in">
+            <div className="bg-green-500 text-white px-4 py-3 rounded-lg shadow-lg flex items-center gap-2 min-w-[300px]">
+              <svg
+                className="w-5 h-5 flex-shrink-0"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M5 13l4 4L19 7"
+                />
+              </svg>
+              <span className="flex-1">{successMessage}</span>
+              <button
+                onClick={() => setSuccessMessage(null)}
+                className="text-white hover:text-gray-200"
+              >
+                <svg
+                  className="w-4 h-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M6 18L18 6M6 6l12 12"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ヘッダー */}
         <div className="mb-4 sm:mb-6">
           <button
@@ -140,99 +756,318 @@ export default function LayoutEditor({ store, initialLayout }: LayoutEditorProps
           </h1>
         </div>
 
-        <div className="bg-white rounded-lg shadow-lg p-4 sm:p-6 space-y-4 sm:space-y-6">
-          {/* 画像アップロード */}
-          <div>
-            <h2 className="text-base sm:text-lg font-semibold text-gray-900 mb-3 sm:mb-4">レイアウト画像</h2>
-            
-            <div className="space-y-3 sm:space-y-4">
-              {/* ファイル選択 */}
-              <div>
-                <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-2">
-                  画像ファイルを選択
-                </label>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleFileChange}
-                  className="block w-full text-xs sm:text-sm text-gray-500 file:mr-2 sm:file:mr-4 file:py-1.5 sm:file:py-2 file:px-2 sm:file:px-4 file:rounded-md file:border-0 file:text-xs sm:file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
-                />
-              </div>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
+          {/* 左側: 画像選択と座席一覧 */}
+          <div className="lg:col-span-1 space-y-4 sm:space-y-6">
+            {/* 画像選択 */}
+            <div className="bg-white rounded-lg shadow-lg p-4 sm:p-6">
+              <h2 className="text-base sm:text-lg font-semibold text-gray-900 mb-3 sm:mb-4">
+                画像を選択
+              </h2>
 
-              {/* アップロードボタン */}
-              {imageFile && (
-                <div>
-                  <button
-                    onClick={handleUpload}
-                    disabled={isUploading}
-                    className="w-full sm:w-auto px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 text-sm sm:text-base"
-                  >
-                    {isUploading ? 'アップロード中...' : '画像をアップロード'}
-                  </button>
+              {isLoadingImages ? (
+                <p className="text-sm text-gray-500">読み込み中...</p>
+              ) : storageImages.length === 0 ? (
+                <p className="text-sm text-gray-500">
+                  バケットに画像がありません。Supabase Storageに画像をアップロードしてください。
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-64 overflow-y-auto">
+                  {storageImages.map((file) => {
+                    // ファイル名がルートにあるか、フォルダ内にあるかを判定
+                    const filePath = file.name.includes('/') ? file.name : file.name
+                    const imageUrl = supabase.storage
+                      .from('layouts')
+                      .getPublicUrl(filePath).data.publicUrl
+                    return (
+                      <button
+                        key={file.id}
+                        onClick={() => handleSelectImage(file.name)}
+                        className={`w-full p-2 text-left border rounded-lg transition-all ${
+                          selectedImageUrl === imageUrl
+                            ? 'border-blue-500 bg-blue-50'
+                            : 'border-gray-200 hover:border-gray-300'
+                        }`}
+                      >
+                        <img
+                          src={imageUrl}
+                          alt={file.name}
+                          className="w-full h-24 object-cover rounded mb-1"
+                        />
+                        <p className="text-xs text-gray-600 truncate">{file.name.split('/').pop() || file.name}</p>
+                      </button>
+                    )
+                  })}
                 </div>
               )}
+            </div>
 
-              {/* プレビュー */}
-              {previewUrl && (
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">
-                    プレビュー
-                  </label>
-                  <div className="border border-gray-300 rounded-lg p-4 bg-gray-50">
-                    <img
-                      src={previewUrl}
-                      alt="レイアウトプレビュー"
-                      className="max-w-full h-auto rounded"
-                    />
+            {/* 座席追加ボタン */}
+            {selectedImageUrl && (
+              <div className="bg-white rounded-lg shadow-lg p-4 sm:p-6">
+                <button
+                  onClick={() => {
+                    setIsAddingSeat(!isAddingSeat)
+                    setSelectedSeat(null)
+                  }}
+                  className={`w-full px-4 py-2 rounded-md text-sm sm:text-base ${
+                    isAddingSeat
+                      ? 'bg-red-600 text-white hover:bg-red-700'
+                      : 'bg-green-600 text-white hover:bg-green-700'
+                  }`}
+                >
+                  {isAddingSeat ? '座席追加をキャンセル' : '座席を追加'}
+                </button>
+                {isAddingSeat && (
+                  <div className="mt-4 space-y-3">
+                    <p className="text-xs text-gray-700 font-medium">座席タイプを選択</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        onClick={() => setSeatType('box')}
+                        className={`px-3 py-2 rounded-md text-sm border-2 transition-all ${
+                          seatType === 'box'
+                            ? 'border-blue-500 bg-blue-50 text-blue-700'
+                            : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
+                        }`}
+                      >
+                        <div className="w-8 h-6 bg-gray-300 mx-auto mb-1 rounded-sm"></div>
+                        ボックス席
+                      </button>
+                      <button
+                        onClick={() => setSeatType('counter')}
+                        className={`px-3 py-2 rounded-md text-sm border-2 transition-all ${
+                          seatType === 'counter'
+                            ? 'border-blue-500 bg-blue-50 text-blue-700'
+                            : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
+                        }`}
+                      >
+                        <div className="w-6 h-6 bg-gray-300 mx-auto mb-1 rounded-full"></div>
+                        カウンター席
+                      </button>
+                    </div>
+                    <p className="text-xs text-gray-500 text-center">
+                      画像上をクリックして座席を配置してください
+                    </p>
                   </div>
+                )}
+              </div>
+            )}
+
+            {/* 座席一覧 */}
+            {selectedImageUrl && (
+              <div className="bg-white rounded-lg shadow-lg p-4 sm:p-6">
+                <h2 className="text-base sm:text-lg font-semibold text-gray-900 mb-3 sm:mb-4">
+                  座席一覧
+                </h2>
+                <div className="space-y-2 max-h-64 overflow-y-auto">
+                  {seats.length === 0 ? (
+                    <p className="text-sm text-gray-500">座席が登録されていません</p>
+                  ) : (
+                    // 重複を除去して表示
+                    Array.from(new Map(seats.map(seat => [seat.id, seat])).values()).map((seat) => (
+                      <div
+                        key={seat.id}
+                        className={`p-2 border rounded-lg cursor-pointer transition-all ${
+                          selectedSeat?.id === seat.id
+                            ? 'border-blue-500 bg-blue-50'
+                            : 'border-gray-200 hover:border-gray-300'
+                        }`}
+                        onClick={() => {
+                          setSelectedSeat(seat)
+                          setIsAddingSeat(false)
+                        }}
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-2">
+                              <div
+                                className={`w-3 h-3 flex-shrink-0 ${STATUS_COLORS[seat.status]} ${
+                                  getSeatType(seat) === 'counter' ? 'rounded-full' : 'rounded-sm'
+                                }`}
+                              />
+                              <span className="font-medium text-sm text-gray-900 truncate">
+                                {STATUS_LABELS[seat.status]} ({getSeatType(seat) === 'box' ? 'ボックス' : 'カウンター'})
+                              </span>
+                            </div>
+                            <p className="text-xs text-gray-500 mt-1">
+                              座標: ({seat.position_x}, {seat.position_y})
+                            </p>
+                          </div>
+                          <div className="flex gap-1">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleCopySeat(seat)
+                              }}
+                              className="text-blue-600 hover:text-blue-800 text-xs px-2 py-1"
+                              title="コピー"
+                            >
+                              コピー
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleDeleteSeat(seat)
+                              }}
+                              className="text-red-600 hover:text-red-800 text-xs px-2 py-1"
+                            >
+                              削除
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 右側: 画像と座席配置 */}
+          <div className="lg:col-span-2">
+            <div className="bg-white rounded-lg shadow-lg p-4 sm:p-6">
+              {selectedImageUrl ? (
+                <>
+                  <div className="mb-4 flex items-center justify-between">
+                    <h2 className="text-base sm:text-lg font-semibold text-gray-900">
+                      レイアウト編集
+                    </h2>
+                    <button
+                      onClick={handleSave}
+                      disabled={isSaving}
+                      className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 text-sm sm:text-base"
+                    >
+                      {isSaving ? '保存中...' : '設定を保存'}
+                    </button>
+                  </div>
+
+                  <div
+                    ref={containerRef}
+                    className="relative border border-gray-300 rounded-lg overflow-auto bg-gray-50"
+                    style={{ maxHeight: '80vh', minHeight: '400px' }}
+                    onClick={handleImageClick}
+                  >
+                    <img
+                      ref={imageRef}
+                      src={selectedImageUrl}
+                      alt="レイアウト"
+                      className="block mx-auto"
+                      style={{
+                        maxWidth: '100%',
+                        maxHeight: '80vh',
+                        width: 'auto',
+                        height: 'auto',
+                      }}
+                      onLoad={handleImageLoad}
+                    />
+
+                    {/* 座席オーバーレイ */}
+                    {imageRef.current && containerRef.current && (() => {
+                      const imgRect = imageRef.current!.getBoundingClientRect()
+                      const containerRect = containerRef.current!.getBoundingClientRect()
+                      const imgOffsetX = imgRect.left - containerRect.left
+                      const imgOffsetY = imgRect.top - containerRect.top
+                      const scaleX = imageRef.current!.offsetWidth / imageRef.current!.naturalWidth
+                      const scaleY = imageRef.current!.offsetHeight / imageRef.current!.naturalHeight
+
+                      return (
+                        <div
+                          className="absolute"
+                          style={{
+                            left: `${imgOffsetX}px`,
+                            top: `${imgOffsetY}px`,
+                            width: `${imageRef.current!.offsetWidth}px`,
+                            height: `${imageRef.current!.offsetHeight}px`,
+                          }}
+                        >
+                          {/* スナップガイドライン */}
+                          {snapLines.map((line, index) => (
+                            <div
+                              key={`snap-${index}`}
+                              className="absolute pointer-events-none z-20"
+                              style={{
+                                ...(line.type === 'vertical'
+                                  ? {
+                                      left: `${line.position}px`,
+                                      top: '0',
+                                      width: '2px',
+                                      height: '100%',
+                                    }
+                                  : {
+                                      left: '0',
+                                      top: `${line.position}px`,
+                                      width: '100%',
+                                      height: '2px',
+                                    }),
+                                backgroundColor: 'rgba(59, 130, 246, 0.6)',
+                                boxShadow: '0 0 4px rgba(59, 130, 246, 0.8)',
+                              }}
+                            />
+                          ))}
+                          
+                          {/* 重複を除去して表示 */}
+                          {Array.from(new Map(seats.map(seat => [seat.id, seat])).values()).map((seat) => {
+                            const isBox = getSeatType(seat) === 'box'
+                            const isSelected = selectedSeat?.id === seat.id
+                            return (
+                              <div
+                                key={seat.id}
+                                className={`absolute border-2 ${
+                                  isSelected
+                                    ? 'border-blue-600 border-4'
+                                    : 'border-white'
+                                } ${isBox ? 'rounded-lg' : 'rounded-full'} shadow-md flex items-center justify-center cursor-move transition-all hover:scale-105 ${STATUS_COLORS[seat.status]}`}
+                                style={{
+                                  left: `${seat.position_x * scaleX}px`,
+                                  top: `${seat.position_y * scaleY}px`,
+                                  width: `${seat.width * scaleX}px`,
+                                  height: `${seat.height * scaleY}px`,
+                                }}
+                                onMouseDown={(e) => handleSeatMouseDown(e, seat)}
+                                title={STATUS_LABELS[seat.status]}
+                              >
+                                {/* リサイズハンドル（選択時のみ表示） */}
+                                {isSelected && (
+                                  <>
+                                    {/* 四隅のリサイズハンドル */}
+                                    <div
+                                      className="absolute -top-1 -left-1 w-3 h-3 bg-blue-600 border-2 border-white rounded-full cursor-nwse-resize z-10"
+                                      onMouseDown={(e) => handleResizeMouseDown(e, seat, 'nw')}
+                                    />
+                                    <div
+                                      className="absolute -top-1 -right-1 w-3 h-3 bg-blue-600 border-2 border-white rounded-full cursor-nesw-resize z-10"
+                                      onMouseDown={(e) => handleResizeMouseDown(e, seat, 'ne')}
+                                    />
+                                    <div
+                                      className="absolute -bottom-1 -left-1 w-3 h-3 bg-blue-600 border-2 border-white rounded-full cursor-nesw-resize z-10"
+                                      onMouseDown={(e) => handleResizeMouseDown(e, seat, 'sw')}
+                                    />
+                                    <div
+                                      className="absolute -bottom-1 -right-1 w-3 h-3 bg-blue-600 border-2 border-white rounded-full cursor-nwse-resize z-10"
+                                      onMouseDown={(e) => handleResizeMouseDown(e, seat, 'se')}
+                                    />
+                                  </>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )
+                    })()}
+
+                    {isAddingSeat && (
+                      <div className="absolute top-4 left-4 bg-yellow-500 text-white px-3 py-2 rounded-lg text-sm font-medium shadow-lg">
+                        画像上をクリックして座席を配置
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="flex items-center justify-center h-64 text-gray-500">
+                  <p>左側から画像を選択してください</p>
                 </div>
               )}
             </div>
-          </div>
-
-          {/* キャンバスサイズ設定 */}
-          <div>
-            <h2 className="text-base sm:text-lg font-semibold text-gray-900 mb-3 sm:mb-4">キャンバスサイズ</h2>
-            <div className="grid grid-cols-2 gap-3 sm:gap-4">
-              <div>
-                <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-1">
-                  幅（px）
-                </label>
-                <input
-                  type="number"
-                  value={canvasWidth}
-                  onChange={(e) => setCanvasWidth(parseInt(e.target.value) || 1000)}
-                  className="w-full px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm"
-                  min="100"
-                />
-              </div>
-              <div>
-                <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-1">
-                  高さ（px）
-                </label>
-                <input
-                  type="number"
-                  value={canvasHeight}
-                  onChange={(e) => setCanvasHeight(parseInt(e.target.value) || 600)}
-                  className="w-full px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm"
-                  min="100"
-                />
-              </div>
-            </div>
-            <p className="text-xs sm:text-sm text-gray-500 mt-2">
-              座席の座標はこのサイズを基準に設定されます
-            </p>
-          </div>
-
-          {/* 保存ボタン */}
-          <div className="flex gap-2 pt-4">
-            <button
-              onClick={handleSave}
-              disabled={isSaving || !previewUrl}
-              className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 text-sm sm:text-base"
-            >
-              {isSaving ? '保存中...' : '設定を保存'}
-            </button>
           </div>
         </div>
       </div>
