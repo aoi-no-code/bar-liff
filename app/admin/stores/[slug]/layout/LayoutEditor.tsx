@@ -141,10 +141,17 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     setIsAddingSeat(false)
   }
 
+  // 編集画面では「表示中の画像の自然サイズ」をキャンバスとして使う（保存後リロード時のずれ防止）
+  const getEffectiveCanvasSize = () => ({
+    width: imageRef.current?.naturalWidth ?? layout?.canvas_width ?? 1000,
+    height: imageRef.current?.naturalHeight ?? layout?.canvas_height ?? 600,
+  })
+
   // 画像上でクリックして座席を配置
   const handleImageClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!selectedImageUrl || !containerRef.current || !imageRef.current) return
 
+    const canvas = getEffectiveCanvasSize()
     const containerRect = containerRef.current.getBoundingClientRect()
     const imgRect = imageRef.current.getBoundingClientRect()
 
@@ -156,20 +163,20 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     const imgOffsetX = imgRect.left - containerRect.left
     const imgOffsetY = imgRect.top - containerRect.top
 
-    // 画像内のクリック位置
+    // 画像内のクリック位置（表示サイズでの座標）
     const imgClickX = clickX - imgOffsetX
     const imgClickY = clickY - imgOffsetY
 
-    // 画像の表示サイズと実際のサイズの比率
-    const scaleX = imageRef.current.naturalWidth / imgRect.width
-    const scaleY = imageRef.current.naturalHeight / imgRect.height
+    // 表示中の画像の自然サイズをキャンバスとしてスケール計算
+    const scaleX = imgRect.width / canvas.width
+    const scaleY = imgRect.height / canvas.height
 
-    // 実際の画像サイズでの座標
-    const actualX = imgClickX * scaleX
-    const actualY = imgClickY * scaleY
+    // canvas座標系での座標（座席のposition_x/yと同じ座標系）
+    const actualX = imgClickX / scaleX
+    const actualY = imgClickY / scaleY
 
     // 画像の範囲外をクリックした場合は無視
-    if (actualX < 0 || actualY < 0 || actualX > imageRef.current.naturalWidth || actualY > imageRef.current.naturalHeight) {
+    if (actualX < 0 || actualY < 0 || actualX > canvas.width || actualY > canvas.height) {
       return
     }
 
@@ -183,10 +190,11 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     } else if (!draggingSeat) {
       // 既存の座席をクリックした場合
       const clickedSeat = seats.find((seat) => {
-        const seatDisplayX = (seat.position_x / scaleX)
-        const seatDisplayY = (seat.position_y / scaleY)
-        const seatDisplayWidth = seat.width / scaleX
-        const seatDisplayHeight = seat.height / scaleY
+        // 座席の表示位置とサイズを計算
+        const seatDisplayX = seat.position_x * scaleX
+        const seatDisplayY = seat.position_y * scaleY
+        const seatDisplayWidth = seat.width * scaleX
+        const seatDisplayHeight = seat.height * scaleY
         
         return (
           imgClickX >= seatDisplayX &&
@@ -210,25 +218,36 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     const handleMouseMove = (e: MouseEvent) => {
       if (!selectedImageUrl || !containerRef.current || !imageRef.current) return
 
+      const canvas = imageRef.current
+        ? {
+            width: imageRef.current.naturalWidth ?? layout?.canvas_width ?? 1000,
+            height: imageRef.current.naturalHeight ?? layout?.canvas_height ?? 600,
+          }
+        : { width: layout?.canvas_width ?? 1000, height: layout?.canvas_height ?? 600 }
+
       const containerRect = containerRef.current.getBoundingClientRect()
       const imgRect = imageRef.current.getBoundingClientRect()
       const imgOffsetX = imgRect.left - containerRect.left
       const imgOffsetY = imgRect.top - containerRect.top
-      const scaleX = imageRef.current.naturalWidth / imgRect.width
-      const scaleY = imageRef.current.naturalHeight / imgRect.height
+      
+      // 表示中の画像の自然サイズをキャンバスとしてスケール計算
+      const scaleX = imgRect.width / canvas.width
+      const scaleY = imgRect.height / canvas.height
 
       const mouseX = e.clientX - containerRect.left
       const mouseY = e.clientY - containerRect.top
       const imgClickX = mouseX - imgOffsetX
       const imgClickY = mouseY - imgOffsetY
-      const actualX = imgClickX * scaleX
-      const actualY = imgClickY * scaleY
+      
+      // canvas座標系での座標
+      const actualX = imgClickX / scaleX
+      const actualY = imgClickY / scaleY
 
       // ドラッグ中の処理
       if (draggingSeat) {
         const seat = draggingSeat.seat
-        let newX = Math.max(0, Math.min(actualX - draggingSeat.offsetX, imageRef.current!.naturalWidth - seat.width))
-        let newY = Math.max(0, Math.min(actualY - draggingSeat.offsetY, imageRef.current!.naturalHeight - seat.height))
+        let newX = Math.max(0, Math.min(actualX - draggingSeat.offsetX, canvas.width - seat.width))
+        let newY = Math.max(0, Math.min(actualY - draggingSeat.offsetY, canvas.height - seat.height))
         
         // スナップ機能: 他の座席との位置関係を検出
         const snapThreshold = 10 // スナップする距離の閾値（ピクセル）
@@ -301,54 +320,155 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
         const seat = resizingSeat.seat
         const corner = resizingSeat.corner
         const isCounter = getSeatType(seat) === 'counter' // カウンター席かどうかを判定
+        const isShiftPressed = e.shiftKey // Shiftキーが押されているか
         let newWidth = seat.width
         let newHeight = seat.height
         let newX = seat.position_x
         let newY = seat.position_y
 
-        if (corner.includes('e')) {
-          newWidth = Math.max(20, actualX - seat.position_x)
-        }
-        if (corner.includes('w')) {
-          newWidth = Math.max(20, seat.position_x + seat.width - actualX)
-          newX = Math.max(0, actualX)
-        }
-        if (corner.includes('s')) {
-          newHeight = Math.max(20, actualY - seat.position_y)
-        }
-        if (corner.includes('n')) {
-          newHeight = Math.max(20, seat.position_y + seat.height - actualY)
-          newY = Math.max(0, actualY)
-        }
-
-        // カウンター席の場合は、widthとheightを同じ値に保つ
-        if (isCounter) {
-          // 変更された方の値に合わせる（より大きな変更があった方）
-          const widthChange = Math.abs(newWidth - seat.width)
-          const heightChange = Math.abs(newHeight - seat.height)
+        // Shiftキーが押されている場合、対角のコーナーを固定して正方形を保つ
+        if (isShiftPressed) {
+          // 対角のコーナー（固定するコーナー）の位置を決定（canvas座標系）
+          let fixedCornerX: number
+          let fixedCornerY: number
           
-          if (widthChange > heightChange) {
-            // widthが変更された場合、heightをwidthに合わせる
-            newHeight = newWidth
+          if (corner.includes('n') && corner.includes('w')) {
+            // 左上をリサイズ → 右下を固定
+            fixedCornerX = seat.position_x + seat.width
+            fixedCornerY = seat.position_y + seat.height
+          } else if (corner.includes('n') && corner.includes('e')) {
+            // 右上をリサイズ → 左下を固定
+            fixedCornerX = seat.position_x
+            fixedCornerY = seat.position_y + seat.height
+          } else if (corner.includes('s') && corner.includes('w')) {
+            // 左下をリサイズ → 右上を固定
+            fixedCornerX = seat.position_x + seat.width
+            fixedCornerY = seat.position_y
+          } else if (corner.includes('s') && corner.includes('e')) {
+            // 右下をリサイズ → 左上を固定
+            fixedCornerX = seat.position_x
+            fixedCornerY = seat.position_y
+          } else if (corner.includes('e')) {
+            // 右端をリサイズ → 左上を固定
+            fixedCornerX = seat.position_x
+            fixedCornerY = seat.position_y
+          } else if (corner.includes('w')) {
+            // 左端をリサイズ → 右上を固定
+            fixedCornerX = seat.position_x + seat.width
+            fixedCornerY = seat.position_y
+          } else if (corner.includes('s')) {
+            // 下端をリサイズ → 左上を固定
+            fixedCornerX = seat.position_x
+            fixedCornerY = seat.position_y
           } else {
-            // heightが変更された場合、widthをheightに合わせる
-            newWidth = newHeight
+            // 上端をリサイズ → 左下を固定
+            fixedCornerX = seat.position_x
+            fixedCornerY = seat.position_y + seat.height
+          }
+
+          // 固定コーナーとマウス位置を表示座標系に変換して距離を計算
+          // これにより、視覚的に1:1の比率を保つ
+          const fixedCornerDisplayX = fixedCornerX * scaleX + imgOffsetX
+          const fixedCornerDisplayY = fixedCornerY * scaleY + imgOffsetY
+          const mouseDisplayX = mouseX
+          const mouseDisplayY = mouseY
+          
+          // 表示座標系での距離（ピクセル単位）
+          const deltaDisplayX = Math.abs(mouseDisplayX - fixedCornerDisplayX)
+          const deltaDisplayY = Math.abs(mouseDisplayY - fixedCornerDisplayY)
+          
+          // 表示上の距離の最大値を取得（＝表示ピクセルでの一辺の長さ）
+          const minDisplaySizePx = 20
+          const displaySidePx = Math.max(minDisplaySizePx, Math.max(deltaDisplayX, deltaDisplayY))
+
+          // 表示ピクセルで正方形にするため逆算:
+          // 表示で S×S ピクセル → width * scaleX = S, height * scaleY = S
+          // よって canvas 上では width = S/scaleX, height = S/scaleY（scaleX≠scaleY なら異なる値）
+          newWidth = displaySidePx / scaleX
+          newHeight = displaySidePx / scaleY
+
+          // コーナーに応じて位置を設定
+          if (corner.includes('n') && corner.includes('w')) {
+            newX = fixedCornerX - newWidth
+            newY = fixedCornerY - newHeight
+          } else if (corner.includes('n') && corner.includes('e')) {
+            newX = fixedCornerX
+            newY = fixedCornerY - newHeight
+          } else if (corner.includes('s') && corner.includes('w')) {
+            newX = fixedCornerX - newWidth
+            newY = fixedCornerY
+          } else if (corner.includes('s') && corner.includes('e')) {
+            newX = fixedCornerX
+            newY = fixedCornerY
+          } else if (corner.includes('e')) {
+            newX = fixedCornerX
+            newY = fixedCornerY
+          } else if (corner.includes('w')) {
+            newX = fixedCornerX - newWidth
+            newY = fixedCornerY
+          } else if (corner.includes('s')) {
+            newX = fixedCornerX
+            newY = fixedCornerY
+          } else {
+            newX = fixedCornerX
+            newY = fixedCornerY - newHeight
+          }
+
+          // 位置を画像範囲内に制限（canvas座標系）
+          newX = Math.max(0, Math.min(newX, canvas.width - newWidth))
+          newY = Math.max(0, Math.min(newY, canvas.height - newHeight))
+        } else {
+          // Shiftキーが押されていない場合の通常のリサイズ処理
+          if (corner.includes('e')) {
+            newWidth = Math.max(20, actualX - seat.position_x)
+          }
+          if (corner.includes('w')) {
+            newWidth = Math.max(20, seat.position_x + seat.width - actualX)
+            newX = Math.max(0, actualX)
+          }
+          if (corner.includes('s')) {
+            newHeight = Math.max(20, actualY - seat.position_y)
+          }
+          if (corner.includes('n')) {
+            newHeight = Math.max(20, seat.position_y + seat.height - actualY)
+            newY = Math.max(0, actualY)
+          }
+
+          // カウンター席の場合は、widthとheightを同じ値に保つ
+          if (isCounter) {
+            // 変更された方の値に合わせる（より大きな変更があった方）
+            const widthChange = Math.abs(newWidth - seat.width)
+            const heightChange = Math.abs(newHeight - seat.height)
+            
+            if (widthChange > heightChange) {
+              // widthが変更された場合、heightをwidthに合わせる
+              newHeight = newWidth
+            } else {
+              // heightが変更された場合、widthをheightに合わせる
+              newWidth = newHeight
+            }
           }
         }
 
-        // 画像の範囲内に収める
-        if (newX + newWidth > imageRef.current!.naturalWidth) {
-          newWidth = imageRef.current!.naturalWidth - newX
-          // カウンター席の場合は、heightも調整
-          if (isCounter) {
+        // 画像の範囲内に収める（canvas座標系）
+        if (newX + newWidth > canvas.width) {
+          newWidth = canvas.width - newX
+          if (isShiftPressed || isCounter) {
             newHeight = newWidth
+            if (corner.includes('n')) {
+              newY = seat.position_y + seat.height - newHeight
+            }
           }
         }
-        if (newY + newHeight > imageRef.current!.naturalHeight) {
-          newHeight = imageRef.current!.naturalHeight - newY
-          // カウンター席の場合は、widthも調整
-          if (isCounter) {
+        if (newY + newHeight > canvas.height) {
+          newHeight = canvas.height - newY
+          // Shiftキーが押されている場合、またはカウンター席の場合は、widthも調整
+          if (isShiftPressed || isCounter) {
             newWidth = newHeight
+            // 左端をリサイズしている場合、X位置も調整
+            if (corner.includes('w')) {
+              newX = seat.position_x + seat.width - newWidth
+            }
           }
         }
 
@@ -370,7 +490,8 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
       if (resizingSeat) {
         const currentSeat = seats.find(s => s.id === resizingSeat.seat.id)
         if (currentSeat) {
-          handleSeatResize(currentSeat, currentSeat.width, currentSeat.height)
+          // リサイズ時に位置も変更されている可能性があるため、位置も渡す
+          handleSeatResize(currentSeat, currentSeat.width, currentSeat.height, currentSeat.position_x, currentSeat.position_y)
         }
       }
       setDraggingSeat(null)
@@ -384,7 +505,7 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
       document.removeEventListener('mousemove', handleMouseMove)
       document.removeEventListener('mouseup', handleMouseUp)
     }
-  }, [draggingSeat, resizingSeat, selectedImageUrl, seats])
+  }, [draggingSeat, resizingSeat, selectedImageUrl, seats, layout])
 
 
   // 座席のドラッグ開始
@@ -397,20 +518,25 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     }
     
     if (!containerRef.current || !imageRef.current) return
-    
+
+    const canvas = getEffectiveCanvasSize()
     const containerRect = containerRef.current.getBoundingClientRect()
     const imgRect = imageRef.current.getBoundingClientRect()
     const imgOffsetX = imgRect.left - containerRect.left
     const imgOffsetY = imgRect.top - containerRect.top
-    const scaleX = imageRef.current.naturalWidth / imgRect.width
-    const scaleY = imageRef.current.naturalHeight / imgRect.height
-    
+
+    // 表示中の画像の自然サイズをキャンバスとしてスケール計算
+    const scaleX = imgRect.width / canvas.width
+    const scaleY = imgRect.height / canvas.height
+
     const mouseX = e.clientX - containerRect.left
     const mouseY = e.clientY - containerRect.top
     const imgClickX = mouseX - imgOffsetX
     const imgClickY = mouseY - imgOffsetY
-    const actualX = imgClickX * scaleX
-    const actualY = imgClickY * scaleY
+    
+    // canvas座標系での座標
+    const actualX = imgClickX / scaleX
+    const actualY = imgClickY / scaleY
     
     // クリック位置から座席の左上角までのオフセットを計算
     const offsetX = actualX - seat.position_x
@@ -427,9 +553,10 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     setResizingSeat({ seat, corner })
   }
 
-  // 座席タイプを判定（width === height ならカウンター席、それ以外はボックス席）
+  // 座席タイプを判定（コードの先頭文字で判定：B=ボックス席、C=カウンター席）
+  // サイズではなくコードで判定することで、リサイズ後も正しく判定できる
   const getSeatType = (seat: SeatWithStatus): 'box' | 'counter' => {
-    return seat.width === seat.height ? 'counter' : 'box'
+    return seat.code.startsWith('C') ? 'counter' : 'box'
   }
 
   // 重複しない座席コードを生成するヘルパー関数
@@ -593,21 +720,37 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
   }
 
   // 座席をリサイズ
-  const handleSeatResize = async (seat: SeatWithStatus, newWidth: number, newHeight: number) => {
+  const handleSeatResize = async (seat: SeatWithStatus, newWidth: number, newHeight: number, newX?: number, newY?: number) => {
     try {
+      const updateData: { width: number; height: number; position_x?: number; position_y?: number } = {
+        width: Math.round(newWidth),
+        height: Math.round(newHeight),
+      }
+
+      // 位置も変更されている場合は更新
+      if (newX !== undefined && newY !== undefined) {
+        updateData.position_x = Math.round(newX)
+        updateData.position_y = Math.round(newY)
+      }
+
       const { error } = await supabase
         .from('seats')
-        .update({
-          width: Math.round(newWidth),
-          height: Math.round(newHeight),
-        })
+        .update(updateData)
         .eq('id', seat.id)
 
       if (error) throw error
 
       setSeats(seats.map((s) => 
         s.id === seat.id 
-          ? { ...s, width: Math.round(newWidth), height: Math.round(newHeight) }
+          ? { 
+              ...s, 
+              width: Math.round(newWidth), 
+              height: Math.round(newHeight),
+              ...(newX !== undefined && newY !== undefined ? {
+                position_x: Math.round(newX),
+                position_y: Math.round(newY)
+              } : {})
+            }
           : s
       ))
       setSuccessMessage('座席のサイズを更新しました')
@@ -617,27 +760,24 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     }
   }
 
-  // 座席を削除
+  // 座席を削除（DBから物理削除。seat_status / seat_status_logs は CASCADE で自動削除）
   const handleDeleteSeat = async (seat: SeatWithStatus) => {
     if (!confirm(`座席を削除しますか？`)) return
 
     try {
-      // まずローカル状態から削除（即座にUIから消す）
-      setSeats(seats.filter((s) => s.id !== seat.id))
-      setSelectedSeat(null)
-      
-      // その後、is_activeをfalseに設定して削除（論理削除）
+      // まずDBから削除
       const { error } = await supabase
         .from('seats')
-        .update({ is_active: false })
+        .delete()
         .eq('id', seat.id)
 
       if (error) {
-        // エラーが発生した場合は、ローカル状態を元に戻す
-        setSeats([...seats, seat])
         console.error('Delete seat error:', error)
         throw error
       }
+      // 成功したらローカル状態からも削除
+      setSeats(seats.filter((s) => s.id !== seat.id))
+      setSelectedSeat(null)
       setSuccessMessage('座席を削除しました')
       setTimeout(() => setSuccessMessage(null), 3000)
     } catch (error: any) {
@@ -646,17 +786,21 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
     }
   }
 
-  // レイアウトを保存
+  // レイアウトを保存（保存時点の表示画像の natural サイズを使い、imageSize の遅延更新によるずれを防ぐ）
   const handleSave = async () => {
     if (!selectedImageUrl) {
       alert('画像を選択してください')
       return
     }
+    if (!imageRef.current?.naturalWidth || !imageRef.current?.naturalHeight) {
+      alert('画像の読み込みが完了してから保存してください')
+      return
+    }
 
     setIsSaving(true)
     try {
-      const canvasWidth = imageSize.width || 1000
-      const canvasHeight = imageSize.height || 600
+      const canvasWidth = imageRef.current.naturalWidth
+      const canvasHeight = imageRef.current.naturalHeight
 
       if (layout) {
         // 既存のレイアウトを更新
@@ -961,14 +1105,20 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
                       onLoad={handleImageLoad}
                     />
 
-                    {/* 座席オーバーレイ */}
+                    {/* 座席オーバーレイ（表示中の画像の自然サイズをキャンバスとして使用） */}
                     {imageRef.current && containerRef.current && (() => {
-                      const imgRect = imageRef.current!.getBoundingClientRect()
+                      const img = imageRef.current!
+                      const canvasW = img.naturalWidth ?? layout?.canvas_width ?? 1000
+                      const canvasH = img.naturalHeight ?? layout?.canvas_height ?? 600
+                      const imgRect = img.getBoundingClientRect()
                       const containerRect = containerRef.current!.getBoundingClientRect()
                       const imgOffsetX = imgRect.left - containerRect.left
                       const imgOffsetY = imgRect.top - containerRect.top
-                      const scaleX = imageRef.current!.offsetWidth / imageRef.current!.naturalWidth
-                      const scaleY = imageRef.current!.offsetHeight / imageRef.current!.naturalHeight
+                      // 他画面（StoreLayoutClient等）と同じく getBoundingClientRect で表示サイズを取得
+                      const imgDisplayWidth = imgRect.width
+                      const imgDisplayHeight = imgRect.height
+                      const scaleX = imgDisplayWidth / canvasW
+                      const scaleY = imgDisplayHeight / canvasH
 
                       return (
                         <div
@@ -976,8 +1126,8 @@ export default function LayoutEditor({ store, initialLayout, initialSeats }: Lay
                           style={{
                             left: `${imgOffsetX}px`,
                             top: `${imgOffsetY}px`,
-                            width: `${imageRef.current!.offsetWidth}px`,
-                            height: `${imageRef.current!.offsetHeight}px`,
+                            width: `${imgDisplayWidth}px`,
+                            height: `${imgDisplayHeight}px`,
                           }}
                         >
                           {/* スナップガイドライン */}
